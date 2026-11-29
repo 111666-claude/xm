@@ -3,7 +3,6 @@ Optimization:
 
 Features:
 - amiga frequency
-- instrument vibrato settings
 
 Bugs:
 - bronzed_girl.xm results in an error (unknown sample encoding scheme)

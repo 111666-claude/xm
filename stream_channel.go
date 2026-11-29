@@ -52,6 +52,13 @@ type streamChannel struct {
 	vibratoStep         uint8
 	vibratoSpeed        uint8
 
+	// Instrument auto-vibrato state. It's fully independent from the
+	// vibrato effect state above, so both can be active at once.
+	autoVibratoPeriodOffset float64 // A separate pitch offset.
+	autoVibratoPhase        uint8
+	autoVibratoDepth        float64 // Current (sweep-scaled) depth.
+	autoVibratoSweepStep    float64 // Per-tick depth increment while sweeping.
+
 	// Ping-pong loop state.
 	reverse bool
 
@@ -125,6 +132,11 @@ func (ch *streamChannel) assignNote(n *patternNote) {
 	}
 
 	ch.vibratoPeriodOffset = 0
+	// Only a new instrument restarts the instrument vibrato.
+	// A note without an instrument keeps the current vibrato phase.
+	if noteKind == noteNormal || noteKind == noteGhostInstrument {
+		ch.restartAutoVibrato()
+	}
 	ch.keyOn = true
 	ch.resetEnvelopes()
 

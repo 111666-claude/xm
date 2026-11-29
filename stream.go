@@ -372,6 +372,11 @@ func (s *Stream) nextTick() bool {
 			s.applyTickEffect(ch)
 		}
 
+		// The instrument auto-vibrato is applied on top of the
+		// pattern effects. Both are accumulative, so a pattern vibrato
+		// doesn't replace or suppress the instrument one.
+		ch.updateAutoVibrato()
+
 		if ch.arpeggioRunning && !note.flags.Contains(noteHasArpeggio) {
 			ch.arpeggioRunning = false
 			ch.arpeggioNoteOffset = 0
@@ -381,7 +386,10 @@ func (s *Stream) nextTick() bool {
 			ch.vibratoPeriodOffset = 0
 		}
 
-		freq := linearFrequency(ch.period - (64 * ch.arpeggioNoteOffset) - (16 * ch.vibratoPeriodOffset))
+		freq := linearFrequency(ch.period -
+			(64 * ch.arpeggioNoteOffset) -
+			(16 * ch.vibratoPeriodOffset) +
+			ch.autoVibratoPeriodOffset)
 		ch.sampleStep = freq / s.module.sampleRate
 		if ch.inst != nil {
 			ch.sampleStep *= ch.inst.sampleStepMultiplier

@@ -96,6 +96,17 @@ type instrument struct {
 
 	volumeFadeoutStep float64
 
+	// Instrument auto-vibrato (also known as "vibrato" in the
+	// instrument header). It is applied on top of any pattern
+	// vibrato/portamento effects.
+	//
+	// vibratoType is the waveform kind: 0=sine, 1=square, 2=ramp up, 3=ramp down.
+	// vibratoDepth is measured in linear period units (1/64 of a semitone).
+	vibratoType  uint8
+	vibratoSweep uint8
+	vibratoDepth uint8
+	vibratoRate  uint8
+
 	loopType   xmfile.SampleLoopType
 	loopLength float64
 	loopStart  float64

@@ -296,6 +296,15 @@ func (c *moduleCompiler) compileInstrument(inst xmfile.Instrument) (instrument, 
 
 		volumeFadeoutStep: float64(inst.VolumeFadeout) / 32768,
 
+		// Like in FT2, the auto-vibrato depth is measured in 1/64 of a
+		// semitone (that is, in linear period units).
+		// FT2 sanitizes these values when loading an XM file,
+		// so some out-of-range values can be found in the wild.
+		vibratoType:  inst.VibratoType,
+		vibratoSweep: inst.VibratoSweep,
+		vibratoDepth: clampMax(inst.VibratoDepth, 0x0F),
+		vibratoRate:  clampMax(inst.VibratoRate, 0x3F),
+
 		loopType:   sample.LoopType(),
 		loopLength: float64(loopLength),
 		loopStart:  float64(loopStart),
