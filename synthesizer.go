@@ -100,6 +100,12 @@ func (s *Synthesizer) GetInstruments() *SynthesizerInstruments {
 func (s *Synthesizer) LoadInstruments(m *xmfile.Module, config LoadModuleConfig) error {
 	s.stream.applyConfigDefaults(m, &config)
 
+	rate, err := validateSampleRate(config.SampleRate)
+	if err != nil {
+		return err
+	}
+	config.SampleRate = rate
+
 	s.stream.activeChannels = s.stream.activeChannels[:0]
 
 	instOnly, err := s.compileModuleInstruments(m, config)

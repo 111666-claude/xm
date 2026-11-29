@@ -1,8 +1,46 @@
 package xm
 
 import (
+	"errors"
 	"math"
 )
+
+const (
+	// numOutputChannels is the number of PCM channels this player produces.
+	// The output is always stereo.
+	numOutputChannels = 2
+
+	// bytesPerPCMSample is the size of a single 16-bit PCM sample.
+	bytesPerPCMSample = 2
+
+	// pcmFrameBytes is the size of one stereo 16-bit PCM frame (L+R).
+	pcmFrameBytes = numOutputChannels * bytesPerPCMSample
+
+	// defaultSampleRate is used when the caller leaves SampleRate at zero.
+	defaultSampleRate uint = 44100
+)
+
+// supportedSampleRates lists the device sample rates that can be selected
+// via LoadModuleConfig.SampleRate.
+var supportedSampleRates = map[uint]bool{
+	32000: true,
+	44100: true,
+	48000: true,
+}
+
+// validateSampleRate normalizes and validates the configured sample rate.
+//
+// A zero value selects the default 44100 Hz rate. Any other rate that is not
+// explicitly supported is rejected.
+func validateSampleRate(rate uint) (uint, error) {
+	if rate == 0 {
+		return defaultSampleRate, nil
+	}
+	if !supportedSampleRates[rate] {
+		return 0, errors.New("unsupported sample rate (only 32000, 44100 and 48000 are supported)")
+	}
+	return rate, nil
+}
 
 type numeric interface {
 	uint8 | int | float64
@@ -63,11 +101,7 @@ func calcSecondsPerRow(ticksPerRow int, bpm float64) float64 {
 
 func calcSamplesPerTick(sampleRate, bpm float64) (samplesPerTick float64, bytesPerTick int) {
 	samplesPerTick = math.Round(sampleRate / (bpm * 0.4))
-	const (
-		channels       = 2
-		bytesPerSample = 2
-	)
-	bytesPerTick = int(samplesPerTick) * channels * bytesPerSample
+	bytesPerTick = int(samplesPerTick) * pcmFrameBytes
 	return samplesPerTick, bytesPerTick
 }
 

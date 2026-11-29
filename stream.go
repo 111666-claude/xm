@@ -31,14 +31,20 @@ type Stream struct {
 	settings streamSettings
 
 	// These values can change during the playback.
-	globalVolume   float64
-	bpm            float64
-	samplesPerTick float64
-	ticksPerRow    int // Also known as "tempo" and "spd"
-	bytesPerTick   int
-	bytePos        int // Used to report the current pos via Seek()
-	t              float64
-	secondsPerRow  float64
+	globalVolume  float64
+	bpm           float64
+	ticksPerRow   int // Also known as "tempo" and "spd"
+	bytePos       int // Used to report the current pos via Seek()
+	t             float64
+	secondsPerRow float64
+
+	// tick schedules how many PCM frames each rendered tick occupies.
+	tick tickScheduler
+
+	// nominalBytesPerTick is the rounded (single) tick size reported by
+	// GetInfo. In the accurate timing mode the actual per-tick size may
+	// differ from it by one frame (pcmFrameBytes bytes).
+	nominalBytesPerTick int
 
 	channels       []streamChannel
 	activeChannels []*streamChannel
@@ -59,9 +65,14 @@ const (
 
 // StreamInfo contains a compiled XM module stream information like bytes per tick, etc.
 type StreamInfo struct {
-	// BytesPerTick tell how much bytes this stream needs to fit a single XM tick.
+	// BytesPerTick tells how much bytes this stream needs to fit a single XM tick.
 	// This value is important, since any slice smaller than this will give no effect
 	// for Read() function. Any greater values will work OK for it.
+	//
+	// This is the rounded, nominal tick size. With drift-free timing (the
+	// 32000 and 48000 Hz rates) an individual tick may occupy one PCM frame
+	// (4 bytes) less or more than this value, but this reported size is still
+	// a safe lower bound for the Read() buffer.
 	BytesPerTick uint
 
 	// MemoryUsage approximates the compiled XM module size in bytes.
@@ -116,9 +127,14 @@ type LoadModuleConfig struct {
 	//
 	// A zero value will assume a sample rate of 44100.
 	//
-	// Note: only two values are supported right now, 44100 and 0.
-	// Therefore, you can only play XM tracks at sample rate of 44100.
-	// This limitation can go away later.
+	// The supported sample rates are 32000, 44100 and 48000.
+	// Any other value makes LoadModule return an error.
+	//
+	// The same module rendered at different sample rates keeps the same
+	// pitch, musical duration and stereo layout. The per-tick frame
+	// scheduling is drift-free, so BPM changes, sample loops and volume
+	// envelopes stay aligned with the music clock even when the number of
+	// frames per tick is not an integer.
 	SampleRate uint
 }
 
@@ -181,9 +197,11 @@ func (s *Stream) assignCompiledModule(m module) {
 func (s *Stream) LoadModule(m *xmfile.Module, config LoadModuleConfig) error {
 	s.applyConfigDefaults(m, &config)
 
-	if config.SampleRate != 44100 {
-		return errors.New("unsupported sample rate (only 44100 is supported)")
+	rate, err := validateSampleRate(config.SampleRate)
+	if err != nil {
+		return err
 	}
+	config.SampleRate = rate
 
 	if cap(s.channels) < m.NumChannels {
 		s.channels = make([]streamChannel, m.NumChannels)
@@ -256,6 +274,10 @@ func (s *Stream) Seek(offset int64, whence int) (int64, error) {
 // and it produces 16-bit (2 bytes per sample) LE PCM data.
 // If you need to have precise info, use Stream.GetInfo() method.
 //
+// At sample rates where a tick is not a whole number of frames
+// (see LoadModuleConfig.SampleRate), individual ticks alternate between two
+// adjacent frame counts while staying drift-free in the long run.
+//
 // If there is a tail in b that was not written to due to the lack
 // of space for a whole tick, n<len(b) will be returned.
 // It doesn't make send to pass a slice that is smaller than a single
@@ -267,15 +289,39 @@ func (s *Stream) Read(b []byte) (int, error) {
 	written := 0
 	eof := false
 
-	for len(b) > s.bytesPerTick {
+	for {
+		// This is the minimum buffer that can always accept another tick at
+		// the current BPM. It is re-evaluated every iteration because a BPM
+		// effect may change it. In legacy (44100) mode it equals the exact
+		// tick size; in the accurate mode it covers the longer of the two
+		// alternating tick lengths.
+		//
+		// The strict ">" mirrors the historical fixed-tick loop, which stops
+		// once the buffer holds no more than a single tick.
+		maxTickBytes := s.tick.maxFrames() * pcmFrameBytes
+		if len(b) <= maxTickBytes {
+			break
+		}
+
 		if !s.nextTick() {
 			eof = true
 			break
 		}
-		s.readTick(b[:s.bytesPerTick])
 
-		written += s.bytesPerTick
-		b = b[s.bytesPerTick:]
+		// nextTick() may have applied a BPM change, so ask the scheduler for
+		// this tick's frame count only now, then advance its phase.
+		tickBytes := s.tick.peekFrames() * pcmFrameBytes
+		s.tick.commitFrames()
+		if len(b) < tickBytes {
+			// The current BPM made this tick larger than the space left in b.
+			// Return what we have; the next Read renders this already-advanced
+			// tick. This keeps every write in bounds rather than truncating it.
+			break
+		}
+		s.readTick(b[:tickBytes])
+
+		written += tickBytes
+		b = b[tickBytes:]
 	}
 
 	s.bytePos += written
@@ -330,7 +376,10 @@ func (s *Stream) rewind() {
 	s.tickIndex = -1
 
 	s.ticksPerRow = s.module.ticksPerRow
-	s.setBPM(s.module.bpm)
+	s.bpm = s.module.bpm
+	s.tick.reset(uint(s.module.sampleRate), s.module.bpm)
+	s.nominalBytesPerTick = s.tick.nominalFrames(s.bpm) * pcmFrameBytes
+	s.secondsPerRow = calcSecondsPerRow(s.ticksPerRow, s.bpm)
 }
 
 func (s *Stream) setTempo(tempo int) {
@@ -340,15 +389,18 @@ func (s *Stream) setTempo(tempo int) {
 
 func (s *Stream) setBPM(bpm float64) {
 	s.bpm = bpm
-	s.samplesPerTick, s.bytesPerTick = calcSamplesPerTick(s.module.sampleRate, s.bpm)
-	s.secondsPerRow = calcSecondsPerRow(s.module.ticksPerRow, s.bpm)
+	// Restart the tick timing for the new BPM so the per-tick frame
+	// scheduling does not accumulate a timing drift.
+	s.tick.setBPM(bpm)
+	s.nominalBytesPerTick = s.tick.nominalFrames(bpm) * pcmFrameBytes
+	s.secondsPerRow = calcSecondsPerRow(s.ticksPerRow, s.bpm)
 }
 
 // GetInfo returns stream-related info.
 // See StreamInfo for more details.
 func (s *Stream) GetInfo() StreamInfo {
 	return StreamInfo{
-		BytesPerTick: uint(s.bytesPerTick),
+		BytesPerTick: uint(s.nominalBytesPerTick),
 		MemoryUsage:  moduleSize(&s.module),
 	}
 }
