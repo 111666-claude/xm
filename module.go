@@ -14,6 +14,11 @@ type module struct {
 	effectTab []noteEffect
 	noteTab   []patternNote
 
+	// linearFreqTable tells which frequency table is used to convert
+	// the note periods into the playback frequencies.
+	// When it's false, the Amiga (logarithmic) frequency table is used.
+	linearFreqTable bool
+
 	sampleRate  float64
 	bpm         float64
 	ticksPerRow int

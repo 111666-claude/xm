@@ -378,10 +378,10 @@ func (s *Stream) nextTick() bool {
 		}
 		if ch.vibratoRunning && !note.flags.Contains(noteHasVibrato) {
 			ch.vibratoRunning = false
-			ch.vibratoPeriodOffset = 0
+			ch.vibratoNoteOffset = 0
 		}
 
-		freq := linearFrequency(ch.period - (64 * ch.arpeggioNoteOffset) - (16 * ch.vibratoPeriodOffset))
+		freq := s.periodFrequency(ch.period, ch.arpeggioNoteOffset+ch.vibratoNoteOffset)
 		ch.sampleStep = freq / s.module.sampleRate
 		if ch.inst != nil {
 			ch.sampleStep *= ch.inst.sampleStepMultiplier
@@ -393,6 +393,31 @@ func (s *Stream) nextTick() bool {
 	}
 
 	return true
+}
+
+// minPeriod returns the lowest period value the playback can use.
+func (s *Stream) minPeriod() float64 {
+	if s.module.linearFreqTable {
+		return 50
+	}
+	return amigaMinPeriod
+}
+
+// periodFrequency converts a note period into a playback frequency (in Hz).
+//
+// The noteOffset is a pitch offset in semitones; it's used by the arpeggio,
+// the vibrato and the other pitch-modifying effects.
+//
+// The linear table uses a semitone-linear period, so the pitch offset is
+// applied as a constant period delta. The Amiga periods are inversely
+// proportional to the frequency, so the offset is applied as a frequency
+// multiplier. This makes the same logical pitch offset sound the same in
+// both modes, even if the resulting periods are different.
+func (s *Stream) periodFrequency(period, noteOffset float64) float64 {
+	if s.module.linearFreqTable {
+		return linearFrequency(period - (64 * noteOffset))
+	}
+	return amigaFrequency(period * math.Exp2(-noteOffset/12.0))
 }
 
 func (s *Stream) tickEnvelopes(ch *streamChannel) {
@@ -471,7 +496,7 @@ func (s *Stream) nextRow() bool {
 }
 
 func (s *Stream) advanceChannelRow(ch *streamChannel, n *patternNote) {
-	ch.assignNote(n)
+	ch.assignNote(n, s.module.linearFreqTable)
 
 	if !ch.effect.IsEmpty() {
 		s.applyRowEffect(ch, n)
@@ -531,7 +556,7 @@ func (s *Stream) applyRowEffect(ch *streamChannel, n *patternNote) {
 		case xmdb.EffectFinePortamentoUp:
 			// XM_MINPERIOD is defined as 50 in MilkyTracker.
 			if e.floatValue != 0 {
-				ch.period = clampMin(ch.period-e.floatValue, 50)
+				ch.period = clampMin(ch.period-e.floatValue, s.minPeriod())
 			}
 
 		case xmdb.EffectFinePortamentoDown:
@@ -546,7 +571,7 @@ func (s *Stream) applyRowEffect(ch *streamChannel, n *patternNote) {
 			// Note: notePortamentoValue was guarded by e.floatValue>0 condition
 			// before, but it looks incorrect?
 			ch.notePortamentoValue = e.floatValue
-			ch.notePortamentoTargetPeriod = linearPeriod(calcRealNote(n.raw, ch.inst))
+			ch.notePortamentoTargetPeriod = calcNotePeriod(s.module.linearFreqTable, n.raw, ch.inst)
 
 		case xmdb.EffectVibrato:
 			if e.arp[0] != 0 {
@@ -610,7 +635,10 @@ func (s *Stream) keyOff(ch *streamChannel) {
 
 func (s *Stream) vibrato(ch *streamChannel) {
 	ch.vibratoStep += ch.vibratoSpeed
-	ch.vibratoPeriodOffset = -2 * waveform(ch.vibratoStep) * ch.vibratoDepth
+	// The linear table previously used 16 period units per depth unit
+	// (a semitone is 64 units), so the depth gets converted into semitones
+	// here. This keeps the pitch variation the same in both frequency modes.
+	ch.vibratoNoteOffset = -2 * waveform(ch.vibratoStep) * ch.vibratoDepth * (16.0 / 64.0)
 }
 
 func (s *Stream) applyTickEffect(ch *streamChannel) {
@@ -624,7 +652,7 @@ func (s *Stream) applyTickEffect(ch *streamChannel) {
 				break
 			}
 			// XM_MINPERIOD is defined as 50 in MilkyTracker.
-			ch.period = clampMin(ch.period-ch.portamentoUpValue, 50)
+			ch.period = clampMin(ch.period-ch.portamentoUpValue, s.minPeriod())
 
 		case xmdb.EffectPortamentoDown:
 			if s.tickIndex == 0 {

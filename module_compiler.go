@@ -40,9 +40,12 @@ func compileModule(m *xmfile.Module, config moduleConfig) (module, error) {
 }
 
 func (c *moduleCompiler) compile(m *xmfile.Module) error {
-	if (m.Flags & (0b1)) != 1 {
-		return errors.New("the Amiga frequency table is not supported yet")
+	// Flag bit 0 selects the frequency table: 0 is the Amiga one,
+	// 1 is the linear one. The other bits are reserved and must be zero.
+	if m.Flags&^(0b1) != 0 {
+		return fmt.Errorf("unsupported module flags: %#04x", m.Flags)
 	}
+	c.result.linearFreqTable = m.Flags&0b1 != 0
 
 	c.result.samplesPerTick, c.result.bytesPerTick = calcSamplesPerTick(c.result.sampleRate, c.result.bpm)
 	c.result.secondsPerRow = calcSecondsPerRow(c.result.ticksPerRow, c.result.bpm)
@@ -389,7 +392,7 @@ func (c *moduleCompiler) compilePatterns(m *xmfile.Module) error {
 				period := 0.0
 				isValid := rawNote.Note > 0 && rawNote.Note < 97
 				if isValid && rawNote.Instrument > 0 {
-					period = linearPeriod(calcRealNote(fnote, inst))
+					period = calcNotePeriod(c.result.linearFreqTable, fnote, inst)
 				}
 
 				e1 := xmdb.Effect{}

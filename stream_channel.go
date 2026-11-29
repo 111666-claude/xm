@@ -1,6 +1,8 @@
 package xm
 
 import (
+	"math"
+
 	"github.com/quasilyte/xm/xmfile"
 )
 
@@ -46,11 +48,11 @@ type streamChannel struct {
 	notePortamentoValue        float64
 
 	// Vibrato effect state.
-	vibratoRunning      bool
-	vibratoPeriodOffset float64
-	vibratoDepth        float64
-	vibratoStep         uint8
-	vibratoSpeed        uint8
+	vibratoRunning    bool
+	vibratoNoteOffset float64
+	vibratoDepth      float64
+	vibratoStep       uint8
+	vibratoSpeed      uint8
 
 	// Ping-pong loop state.
 	reverse bool
@@ -82,7 +84,7 @@ func (ch *streamChannel) resetEnvelopes() {
 	ch.panningEnvelope.frame = 0
 }
 
-func (ch *streamChannel) assignNote(n *patternNote) {
+func (ch *streamChannel) assignNote(n *patternNote, linearFreqTable bool) {
 	// Some sensible row note states:
 	//
 	//	[note] [instrument]
@@ -124,13 +126,13 @@ func (ch *streamChannel) assignNote(n *patternNote) {
 		}
 	}
 
-	ch.vibratoPeriodOffset = 0
+	ch.vibratoNoteOffset = 0
 	ch.keyOn = true
 	ch.resetEnvelopes()
 
 	if !hasNotePortamento && n.flags.Contains(noteValid) {
 		if n.period == 0 {
-			ch.period = linearPeriod(calcRealNote(n.raw, ch.inst))
+			ch.period = calcNotePeriod(linearFreqTable, n.raw, ch.inst)
 		} else {
 			ch.period = n.period
 		}
@@ -150,20 +152,46 @@ func (ch *streamChannel) assignNote(n *patternNote) {
 }
 
 func (ch *streamChannel) NextSample() int16 {
-	sampleOffset := int(ch.sampleOffset)
-	if sampleOffset >= len(ch.inst.samples) {
+	offset := ch.sampleOffset
+	// The offset can become non-finite or out of bounds for the extreme
+	// pitch values, so it must be checked before the int conversion
+	// (that could otherwise produce an out-of-range slice index).
+	if !(offset >= 0) || offset >= float64(len(ch.inst.samples)) {
 		return 0
 	}
 
-	v := ch.inst.samples[sampleOffset]
+	v := ch.inst.samples[int(offset)]
 
-	ch.sampleOffset += ch.sampleStep
-	if ch.sampleOffset >= ch.inst.loopEnd {
-		for ch.sampleOffset >= ch.inst.loopEnd {
-			ch.sampleOffset -= ch.inst.loopLength
+	step := ch.sampleStep
+	if !(step > 0) || math.IsInf(step, 0) {
+		// A zero or invalid step would either freeze the sample or
+		// produce an infinite loop below.
+		return v
+	}
+	offset += step
+
+	loopEnd := ch.inst.loopEnd
+	loopLength := ch.inst.loopLength
+	if loopLength > 0 && offset >= loopEnd {
+		// The loop wraps the offset back. The typical step is much smaller
+		// than the loop, but the extreme pitch values can produce a step
+		// that is many loops long; the iteration count is bounded so the
+		// offset wraps in a constant time in that case.
+		for i := 0; offset >= loopEnd; i++ {
+			if i >= 64 {
+				offset = math.Mod(offset-ch.inst.loopStart, loopLength) + ch.inst.loopStart
+				if !(offset >= ch.inst.loopStart && offset < loopEnd) {
+					// The precision loss for the very large offsets can
+					// make the result unusable; start the loop from the top.
+					offset = ch.inst.loopStart
+				}
+				break
+			}
+			offset -= loopLength
 		}
 	}
 
+	ch.sampleOffset = offset
 	return v
 }
 
