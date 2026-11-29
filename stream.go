@@ -42,6 +42,12 @@ type Stream struct {
 
 	channels       []streamChannel
 	activeChannels []*streamChannel
+
+	// muted[i] is true when the i-th XM channel is muted.
+	// Muted channels render zero stems and are excluded from the mix,
+	// but keep advancing their playback state.
+	// It is preserved by rewind() so Rewind and loops don't reset it.
+	muted []bool
 }
 
 type streamSettings struct {
@@ -181,9 +187,14 @@ func (s *Stream) LoadModule(m *xmfile.Module, config LoadModuleConfig) error {
 	if cap(s.channels) < m.NumChannels {
 		s.channels = make([]streamChannel, m.NumChannels)
 		s.activeChannels = make([]*streamChannel, m.NumChannels)
+		s.muted = make([]bool, m.NumChannels)
 	}
 	s.channels = s.channels[:m.NumChannels]
 	s.activeChannels = s.activeChannels[:0]
+	s.muted = s.muted[:m.NumChannels]
+	for i := range s.muted {
+		s.muted[i] = false
+	}
 
 	compiled, err := compileModule(m, moduleConfig{
 		sampleRate: config.SampleRate,
@@ -305,6 +316,7 @@ func (s *Stream) rewind() {
 		module:         s.module,
 		channels:       s.channels,
 		activeChannels: s.activeChannels,
+		muted:          s.muted,
 		settings:       s.settings,
 	}
 
