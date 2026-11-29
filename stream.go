@@ -42,6 +42,17 @@ type Stream struct {
 
 	channels       []streamChannel
 	activeChannels []*streamChannel
+
+	// tickBuf is a scratch buffer that holds the rendered PCM of the
+	// current tick. Read may consume only a part of it, so the rest is
+	// kept here for the subsequent Read calls. This makes it possible to
+	// use buffers of any size, even smaller than a single tick.
+	//
+	// tickBuf[:tickPos] is the consumed part, tickBuf[tickPos:tickLen]
+	// is the pending part. Both tickPos and tickLen are zeroed by rewind().
+	tickBuf []byte
+	tickPos int // In bytes, the same units as bytePos.
+	tickLen int
 }
 
 type streamSettings struct {
@@ -59,9 +70,10 @@ const (
 
 // StreamInfo contains a compiled XM module stream information like bytes per tick, etc.
 type StreamInfo struct {
-	// BytesPerTick tell how much bytes this stream needs to fit a single XM tick.
-	// This value is important, since any slice smaller than this will give no effect
-	// for Read() function. Any greater values will work OK for it.
+	// BytesPerTick tells how many bytes this stream produces for a single XM tick.
+	// This value is informational; Read accepts buffers of any size.
+	// Note that the actual bytes per tick value may change during the playback
+	// (for example, when a BPM change effect is executed).
 	BytesPerTick uint
 
 	// MemoryUsage approximates the compiled XM module size in bytes.
@@ -249,49 +261,77 @@ func (s *Stream) Seek(offset int64, whence int) (int64, error) {
 
 // Read puts next PCM bytes into provided slice.
 //
-// The slice is expected to fit at least a single tick.
-// With BPM=120, Tempo=10 and SampleRate=44100 a single tick
-// would require 882*bytesPerSample*numChannels = 2208 bytes.
-// Note that this library only supports stereo output (numChannels=2)
-// and it produces 16-bit (2 bytes per sample) LE PCM data.
-// If you need to have precise info, use Stream.GetInfo() method.
+// The slice can be of any positive size; it doesn't have to fit
+// a whole tick. If b ends in the middle of a tick (or even in the
+// middle of a single stereo sample), Read returns exactly len(b)
+// bytes and the playback state is preserved, so the next Read call
+// will continue right where the previous one stopped.
 //
-// If there is a tail in b that was not written to due to the lack
-// of space for a whole tick, n<len(b) will be returned.
-// It doesn't make send to pass a slice that is smaller than a single
-// tick chunk (2k+ bytes), but it makes sense to pass a bigger slice
-// as this method will try to fit as many ticks as possible.
+// Any buffer size produces the same byte sequence as a single big
+// read of the whole stream. Note that the total size of a tick
+// depends on the current BPM, so it may change during the playback.
+// See Stream.GetInfo() method if you need to know the current
+// bytes per tick value.
 //
 // When stream has no bytes to produce, io.EOF error is returned.
+// In this case Read can still return some bytes (n > 0); the next
+// Read call will return (0, io.EOF) again.
+// When looping is enabled, Read will never return io.EOF.
 func (s *Stream) Read(b []byte) (int, error) {
+	if len(b) == 0 {
+		return 0, nil
+	}
+
 	written := 0
-	eof := false
 
-	for len(b) > s.bytesPerTick {
+	for written < len(b) {
+		if s.tickPos < s.tickLen {
+			// There are some pending bytes from the previously rendered tick.
+			// Consuming them doesn't advance the playback state, so no
+			// events are triggered and no effects are applied.
+			n := copy(b[written:], s.tickBuf[s.tickPos:s.tickLen])
+			s.tickPos += n
+			written += n
+			s.bytePos += n
+			continue
+		}
+
 		if !s.nextTick() {
-			eof = true
-			break
-		}
-		s.readTick(b[:s.bytesPerTick])
-
-		written += s.bytesPerTick
-		b = b[s.bytesPerTick:]
-	}
-
-	s.bytePos += written
-
-	if eof {
-		if s.settings.loop {
+			if !s.settings.loop {
+				return written, io.EOF
+			}
 			s.Rewind()
-			return written, nil
+			if written == 0 {
+				// Nothing was written, so nothing was advanced either.
+				// Don't spin forever on an empty stream.
+				return 0, nil
+			}
+			continue
 		}
-		return written, io.EOF
+
+		s.tickLen = s.bytesPerTick
+		if s.tickLen <= 0 {
+			// A degenerate BPM value made a tick have no bytes.
+			// There is nothing we can produce in this state.
+			return written, io.EOF
+		}
+		if cap(s.tickBuf) < s.tickLen {
+			// Allocate a buffer with some spare space to avoid reallocations
+			// when the BPM is changing dynamically.
+			s.tickBuf = make([]byte, s.tickLen, s.tickLen*2)
+		}
+		s.tickBuf = s.tickBuf[:s.tickLen]
+		s.tickPos = 0
+		s.readTick(s.tickBuf)
 	}
+
 	return written, nil
 }
 
 // Rewind prepares the stream to play the module right from the start.
 // Doing rewind is relatively cheap.
+// Any partially read tick data is discarded, so the stream
+// will play the module from its very first byte again.
 func (s *Stream) Rewind() {
 	if s.settings.eventHandler != nil {
 		s.settings.eventHandler(StreamEvent{
@@ -311,6 +351,10 @@ func (s *Stream) rewind() {
 		channels:       s.channels,
 		activeChannels: s.activeChannels,
 		settings:       s.settings,
+		// Keep the tick buffer allocated (it's just a scratch buffer),
+		// but the zero tickPos and tickLen values ensure that no
+		// previously rendered bytes can leak into the new playback.
+		tickBuf: s.tickBuf[:0],
 	}
 
 	// Now initialize the player to the "ready to start" state.
@@ -750,7 +794,14 @@ func (s *Stream) readTick(b []byte) {
 		volumeRamp = 1.0 / 180.0
 	)
 
-	for i := 0; i < rampBytes; i += 4 {
+	// A tick is always an exact number of 4-byte stereo frames,
+	// but let's be defensive and handle a degenerate case as well.
+	rampEnd := rampBytes
+	if rampEnd > n {
+		rampEnd = n
+	}
+
+	for i := 0; i < rampEnd; i += 4 {
 		left := int16(0)
 		right := int16(0)
 
@@ -769,7 +820,7 @@ func (s *Stream) readTick(b []byte) {
 		putPCM(b[i:], uint16(left), uint16(right))
 	}
 
-	for i := rampBytes; i < n; i += 4 {
+	for i := rampEnd; i < n; i += 4 {
 		left := int16(0)
 		right := int16(0)
 
